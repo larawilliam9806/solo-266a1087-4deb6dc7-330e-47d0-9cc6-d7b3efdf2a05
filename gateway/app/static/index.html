@@ -141,6 +141,64 @@
   }
   .toast.show { opacity: 1; transform: translateY(0); }
   .toast.err { border-color: rgba(255,107,107,.6); color: #ffc4c4; }
+
+  /* ------------------------------------------------ trajectory panel */
+  .req-head { cursor: pointer; user-select: none; }
+  .req-head:hover { background: #223049; }
+  .chev { color: var(--muted); transition: transform .15s; font-size: 11px; width: 12px; }
+  .req.open .chev { transform: rotate(90deg); }
+  .rid-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+    color: #9fb4dd; background: #0e1421; border: 1px solid var(--line);
+    border-radius: 5px; padding: 1px 7px; cursor: pointer;
+  }
+  .rid-chip:hover { border-color: var(--accent); color: #d6e4ff; }
+  .traj {
+    margin-top: 12px; border: 1px solid var(--line); border-radius: 10px;
+    background: #101728; padding: 12px 14px;
+  }
+  .traj-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .traj-head .title { font-weight: 600; font-size: 13px; color: #c9d5ea; }
+  .stage-pill {
+    display: inline-flex; align-items: center; gap: 7px; border-radius: 999px;
+    padding: 2px 11px; font-size: 12px; border: 1px solid var(--line);
+    background: var(--panel-2); color: var(--muted);
+  }
+  .stage-pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); }
+  .stage-pill.active { color: #a9c6ff; border-color: rgba(79,140,255,.5); background: rgba(79,140,255,.12); }
+  .stage-pill.active .dot { background: var(--accent); animation: pulse 1s infinite; }
+  .stage-pill.ok { color: #7ff0c0; border-color: rgba(53,196,138,.45); background: rgba(53,196,138,.1); }
+  .stage-pill.ok .dot { background: var(--ok); }
+  .stage-pill.bad { color: #ffb0b0; border-color: rgba(255,107,107,.5); background: rgba(255,107,107,.1); }
+  .stage-pill.bad .dot { background: var(--bad); }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+  .segbar { display: flex; height: 10px; border-radius: 6px; overflow: hidden; background: #0c1220; border: 1px solid var(--line); margin: 4px 0 10px; }
+  .segbar > div { height: 100%; transition: width .25s ease; min-width: 2px; }
+  .seg-queue { background: #7c8aa8; }
+  .seg-delay { background: var(--warn); }
+  .seg-search { background: var(--accent); }
+  .segtable { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .segtable td { padding: 5px 8px; border-bottom: 1px solid rgba(42,53,80,.55); }
+  .segtable tr:last-child td { border-bottom: none; }
+  .segtable .sname { color: var(--text); white-space: nowrap; }
+  .segtable .sstat { width: 70px; color: var(--muted); }
+  .segtable .sms { width: 110px; text-align: right; font-variant-numeric: tabular-nums; color: #d6e4ff; white-space: nowrap; }
+  .seg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--idle); }
+  .seg-dot.done { background: var(--ok); }
+  .seg-dot.active { background: var(--accent); animation: pulse 1s infinite; }
+  .seg-dot.pending { background: #3a4663; }
+  .traj-meta { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; color: var(--muted); font-size: 12px; }
+  .traj-meta b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .traj-note { border-radius: 8px; padding: 9px 12px; font-size: 12.5px; margin-top: 8px; border: 1px solid var(--line); background: var(--panel-2); }
+  .traj-note.info { color: #c6d4f2; }
+  .traj-note.warn { color: #ffd489; border-color: rgba(245,181,68,.45); background: rgba(245,181,68,.08); }
+  .traj-note.err { color: #ffb0b0; border-color: rgba(255,107,107,.45); background: rgba(255,107,107,.08); }
+  .traj-note.muted { color: var(--muted); }
+  .lookup-box { display: flex; gap: 10px; flex-wrap: wrap; }
+  .lookup-box input { min-width: 280px; flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+  #lookup-result { margin-top: 12px; }
+  .mini-btn { padding: 2px 9px; font-size: 12px; border-radius: 6px; }
+  .timeout-flag { color: #ffb0b0; font-size: 12px; border: 1px solid rgba(255,107,107,.45); background: rgba(255,107,107,.1); border-radius: 6px; padding: 1px 8px; }
 </style>
 </head>
 <body>
@@ -183,7 +241,17 @@
   </section>
 
   <section class="card">
-    <h2>本轮逐条对照</h2>
+    <h2>按原请求编号查询新版轨迹</h2>
+    <form id="lookup-form" class="lookup-box">
+      <input id="lookup-input" type="text" placeholder="粘贴原请求编号，例如 r1-ab12cd34-q1" autocomplete="off" />
+      <button type="submit" class="primary">查询新版进度 / 耗时</button>
+      <span class="hint" style="align-self:center;">对照因等待新版超时被记为失败后，仍可用原编号查看新版后续进度与最终耗时，对照失败状态不变。</span>
+    </form>
+    <div id="lookup-result"><div class="empty">输入请求编号后可随时查询；新版仍在处理时会自动刷新。</div></div>
+  </section>
+
+  <section class="card">
+    <h2>本轮逐条对照 <span class="hint" style="font-weight:400;">（点击任意一条记录可展开新版处理轨迹）</span></h2>
     <div class="counts" id="round-counts" style="margin-bottom:12px;"></div>
     <div id="requests"><div class="empty">本轮尚无搜索请求。</div></div>
   </section>
@@ -204,9 +272,12 @@ const STATUS_LABEL = {
 const $ = (id) => document.getElementById(id);
 let viewingRoundId = null;   // null => follow current round
 let lastState = null;
+let lastRound = null;
 let pollTimer = null;
 let lastRoundId = null;
 let lastHealth = "";
+const expandedIds = new Set();
+const trajCache = {};
 
 function toast(msg, isErr = false) {
   const el = $("toast");
@@ -314,14 +385,26 @@ function renderRequests(round) {
   box.innerHTML = round.requests.map((r) => {
     const when = esc(r.submitted_at || "");
     const delay = r.delay_ms ? `，新版延迟 ${r.delay_ms}ms` : "";
+    const open = expandedIds.has(r.id);
+    const cached = trajCache[r.id];
     return `
-      <div class="req">
-        <div class="req-head">
+      <div class="req ${open ? "open" : ""}" data-req="${esc(r.id)}">
+        <div class="req-head" data-action="toggle" data-req="${esc(r.id)}"
+             role="button" tabindex="0" title="点开查看新版处理到了哪一步">
+          <span class="chev">▶</span>
           <span class="q">#${r.seq} ${esc(r.query)}</span>
           ${badge(r.status)}
+          ${r.shadow && r.shadow.timed_out ? `<span class="timeout-flag">等待新版超时</span>` : ""}
+          <span class="rid-chip" data-action="copy-id" data-req="${esc(r.id)}"
+                title="点击复制原请求编号">${esc(r.id)}</span>
           <span class="meta">${when}${delay}</span>
+          <span class="spacer" style="flex:1"></span>
+          <span class="hint">${open ? "收起轨迹" : "新版轨迹"}</span>
         </div>
-        <div class="req-body">
+        <div class="req-body" ${open ? "" : 'style="display:none"'}>
+          <div class="traj" id="traj-${cssId(r.id)}">
+            ${cached ? renderTrajectory(cached) : `<div class="empty">正在读取新版轨迹…</div>`}
+          </div>
           ${renderPositions(r)}
           <div class="legacy-out">
             <div>旧版响应（立即返回，前 ${r.legacy.doc_ids.length} 个编号）：
@@ -334,6 +417,275 @@ function renderRequests(round) {
       </div>`;
   }).join("");
 }
+
+// CSS id escape for request ids (they contain dashes, safe, but be defensive).
+function cssId(id) {
+  return String(id).replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+const STAGE_VIEW = {
+  queued:     { cls: "active", text: "排队中" },
+  queue:      { cls: "active", text: "排队中" },
+  delay:      { cls: "active", text: "模拟延迟中" },
+  delaying:   { cls: "active", text: "模拟延迟中" },
+  search:     { cls: "active", text: "检索中" },
+  searching:  { cls: "active", text: "检索中" },
+  succeeded:  { cls: "ok", text: "新版处理完成" },
+  completed:  { cls: "ok", text: "新版处理完成" },
+  done:       { cls: "ok", text: "新版处理完成" },
+  failed:     { cls: "bad", text: "新版处理失败" },
+  error:      { cls: "bad", text: "新版处理失败" },
+};
+
+function stagePill(t) {
+  const stage = t.stage || t.current_stage || t.phase || "pending";
+  const view = STAGE_VIEW[stage] || { cls: "active", text: t.stage_label || stage };
+  const label = t.stage_label || t.current_stage_label || view.text;
+  return `<span class="stage-pill ${view.cls}"><span class="dot"></span>${esc(label)}</span>`;
+}
+
+function segmentRows(t) {
+  const segs = t.segments || t.stages || t.steps || t.stages_detail || [];
+  if (!segs.length) return "";
+  return segs.map((s) => {
+    const stat = s.status || s.state || "pending";
+    const statText = stat === "done" ? "已完成" : stat === "active" ? "进行中" : "待处理";
+    const ms = s.elapsed_ms ?? s.duration_ms ?? s.ms ?? 0;
+    const name = s.label || s.name || s.key;
+    return `
+      <tr>
+        <td class="sname"><span class="seg-dot ${esc(stat)}"></span>${esc(name)}</td>
+        <td class="sstat">${statText}</td>
+        <td class="sms">${Number(ms).toLocaleString()} ms${stat === "active" ? " …" : ""}</td>
+      </tr>`;
+  }).join("");
+}
+
+function segmentBar(t) {
+  const timings = t.timings || {};
+  const q = Number(timings.queue_ms ?? timings.queued_ms ?? 0) || 0;
+  const d = Number(timings.delay_ms ?? timings.simulated_delay_ms ?? 0) || 0;
+  const s = Number(timings.search_ms ?? 0) || 0;
+  const total = Math.max(q + d + s, 1);
+  const w = (v) => `${Math.max((v / total) * 100, v > 0 ? 1.5 : 0)}%`;
+  return `
+    <div class="segbar" title="排队 / 模拟延迟 / 检索本身 耗时占比">
+      <div class="seg-queue" style="width:${w(q)}" title="排队 ${q}ms"></div>
+      <div class="seg-delay" style="width:${w(d)}" title="模拟延迟 ${d}ms"></div>
+      <div class="seg-search" style="width:${w(s)}" title="检索 ${s}ms"></div>
+    </div>
+    <div class="counts" style="margin-bottom:6px;">
+      <span><i class="seg-dot done" style="background:var(--idle)"></i>排队 <b>${q}</b>ms</span>
+      <span><i class="seg-dot done" style="background:var(--warn)"></i>模拟延迟 <b>${d}</b>ms</span>
+      <span><i class="seg-dot done" style="background:var(--accent)"></i>检索本身 <b>${s}</b>ms</span>
+    </div>`;
+}
+
+function renderTrajectory(data) {
+  if (!data) return `<div class="empty">暂无轨迹数据。</div>`;
+  if (data.__error) {
+    return `<div class="traj-note err">查询新版轨迹失败：${esc(data.__error)}
+      <div style="margin-top:8px;"><button class="mini-btn" data-action="retry" data-req="${esc(data.__id || "")}">重试</button></div></div>`;
+  }
+
+  // State 1: shadow request was never launched (cap / legacy failure).
+  if (data.reason === "not_launched" || data.shadow_launched === false) {
+    const msg = data.message || data.detail || "本次未发起影子请求。";
+    return `
+      <div class="traj-head">
+        <span class="stage-pill"><span class="dot"></span>未发起影子请求</span>
+      </div>
+      <div class="traj-note muted">${esc(msg)}</div>
+      <div class="traj-meta">
+        <span>原请求编号 <b>${esc(data.request_id)}</b></span>
+        <span>对照状态 <b>${esc(data.comparison_status_label || data.comparison_status || "-")}</b></span>
+      </div>`;
+  }
+
+  // State 2: launched, but the candidate has no trajectory for the id.
+  if (data.found === false || data.available === false) {
+    const msg = data.message || data.detail || "新版查不到该轨迹。";
+    const cached = data.cached_trajectory
+      || (data.record && data.record.shadow && data.record.shadow.trajectory);
+    return `
+      <div class="traj-head">
+        <span class="stage-pill bad"><span class="dot"></span>新版查不到轨迹</span>
+        <button class="mini-btn" data-action="retry" data-req="${esc(data.request_id)}">重新查询</button>
+      </div>
+      <div class="traj-note warn">${esc(msg)}</div>
+      ${cached ? `
+        <div class="traj-note info" style="margin-top:8px;">
+          以下为网关在新版响应返回时留存的<b>最终快照</b>（实时轨迹已在新版侧不可查）。
+        </div>
+        <div style="margin-top:8px;">${renderTrajectory({ ...cached, comparison_status: data.comparison_status, record: data.record })}</div>` : ""}
+      <div class="traj-meta">
+        <span>影子请求<b>已发起</b></span>
+        <span>原请求编号 <b>${esc(data.request_id)}</b></span>
+        ${data.upstream_error ? `<span>上游错误：${esc(data.upstream_error)}</span>` : ""}
+      </div>`;
+  }
+
+  // State 3: live / finished trajectory.
+  const t = data.trajectory || data;
+  const active = !(t.done || t.finished || t.completed || t.succeeded || t.failed);
+  const total = t.total_ms ?? t.elapsed_ms ?? t.duration_ms ?? 0;
+  const comparisonFailed = data.comparison_status === "failed";
+  const timedOut = data.record?.shadow?.timed_out
+    || data.gateway?.shadow?.timed_out;
+  const gwDuration = data.record?.shadow?.duration_ms
+    ?? data.gateway?.shadow?.duration_ms;
+  return `
+    <div class="traj-head">
+      <span class="title">新版处理进度</span>
+      ${stagePill(t)}
+      ${active ? `<span class="hint">数据实时刷新中…</span>` : `<span class="hint">轨迹已结束</span>`}
+      <span class="spacer" style="flex:1"></span>
+      <button class="mini-btn" data-action="retry" data-req="${esc(data.request_id)}">刷新</button>
+    </div>
+    ${comparisonFailed ? `
+      <div class="traj-note err">
+        ${timedOut ? "对照因等待新版超时已记为<b>失败</b>，该状态保持不变；" : "该条对照状态为<b>失败</b>，保持不变；"}
+        下方是按原请求编号 <code>${esc(data.request_id)}</code> 查到的新版${active ? "实时进度" : "最终耗时"}。
+      </div>` : ""}
+    ${segmentBar(t)}
+    <table class="segtable"><tbody>${segmentRows(t)}</tbody></table>
+    <div class="traj-meta">
+      <span>端到端总耗时 <b>${Number(total).toLocaleString()} ms</b></span>
+      ${gwDuration != null ? `<span>网关等待影子耗时 <b>${Number(gwDuration).toLocaleString()} ms</b></span>` : ""}
+      <span>原请求编号 <b>${esc(data.request_id)}</b></span>
+      ${data.round_id ? `<span>所属轮次 <b>${esc(data.round_id)}</b></span>` : ""}
+      ${t.result_count != null ? `<span>新版结果数 <b>${esc(t.result_count)}</b></span>` : ""}
+    </div>
+    ${t.error ? `<div class="traj-note err">新版处理错误：${esc(t.error)}</div>` : ""}`;
+}
+
+async function fetchTrajectory(requestId) {
+  try {
+    return await api(`/api/requests/${encodeURIComponent(requestId)}/trajectory`);
+  } catch (err) {
+    // 404 (unknown id) still carries a JSON body; api() throws with detail.
+    return { __error: err.message, __id: requestId };
+  }
+}
+
+function trajectoryIsTerminal(data) {
+  if (!data || data.__error) return true;
+  if (data.reason === "not_launched") return true;
+  if (data.found === false || data.available === false) return true;
+  const t = data.trajectory || data;
+  return !!(t.done || t.finished || t.completed || t.succeeded || t.failed);
+}
+
+async function refreshExpandedTrajectories() {
+  for (const id of Array.from(expandedIds)) {
+    const existing = trajCache[id];
+    // Terminal panels do not need constant refetching; manual refresh remains.
+    if (existing && trajectoryIsTerminal(existing)) continue;
+    const data = await fetchTrajectory(id);
+    trajCache[id] = data;
+    const box = document.getElementById(`traj-${cssId(id)}`);
+    if (box) box.innerHTML = renderTrajectory(data);
+  }
+}
+
+let trajPollTimer = null;
+function scheduleTrajectoryPoll() {
+  clearTimeout(trajPollTimer);
+  trajPollTimer = setTimeout(async () => {
+    await refreshExpandedTrajectories();
+    // Keep the standalone lookup panel live until its trajectory terminates.
+    if (lookupState.id && lookupState.data
+        && !trajectoryIsTerminal(lookupState.data)) {
+      const data = await fetchTrajectory(lookupState.id);
+      lookupState.data = data;
+      renderLookupResult();
+    }
+    scheduleTrajectoryPoll();
+  }, 800);
+}
+
+// Event delegation: expand/collapse, copy id, inline retry.
+document.addEventListener("click", async (event) => {
+  const actionEl = event.target.closest("[data-action]");
+  if (!actionEl) return;
+  const action = actionEl.dataset.action;
+  const reqId = actionEl.dataset.req;
+  if (action === "copy-id") {
+    event.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(reqId);
+      toast(`已复制请求编号 ${reqId}`);
+    } catch (_) {
+      toast(reqId);
+    }
+    return;
+  }
+  if (action === "retry") {
+    event.stopPropagation();
+    delete trajCache[reqId];
+    if (expandedIds.has(reqId)) {
+      const box = document.getElementById(`traj-${cssId(reqId)}`);
+      if (box) box.innerHTML = `<div class="empty">正在重新查询…</div>`;
+      const data = await fetchTrajectory(reqId);
+      trajCache[reqId] = data;
+      if (box) box.innerHTML = renderTrajectory(data);
+    } else if (lookupState.id === reqId) {
+      runLookup(reqId);
+    }
+    return;
+  }
+  if (action === "toggle") {
+    toggleTrajectory(reqId);
+  }
+});
+
+// Keyboard accessibility for the head row.
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const head = event.target.closest?.(".req-head[role=button]");
+  if (head) {
+    event.preventDefault();
+    toggleTrajectory(head.dataset.req);
+  }
+});
+
+function toggleTrajectory(reqId) {
+  if (expandedIds.has(reqId)) expandedIds.delete(reqId);
+  else expandedIds.add(reqId);
+  // Re-render current view immediately via the cached round if available.
+  if (lastRound) renderRequests(lastRound);
+  refreshExpandedTrajectories();
+}
+
+// ----------------------------------------------------------- id lookup box
+let lookupState = { id: "", data: null, loading: false };
+
+function renderLookupResult() {
+  const box = $("lookup-result");
+  if (!box || !lookupState.id) return;
+  if (lookupState.loading && !lookupState.data) {
+    box.innerHTML = `<div class="empty">正在查询 ${esc(lookupState.id)} …</div>`;
+    return;
+  }
+  if (!lookupState.data) return;
+  box.innerHTML = `<div class="traj" style="margin-top:0;">${renderTrajectory(lookupState.data)}</div>`;
+}
+
+async function runLookup(rawId) {
+  const id = String(rawId || "").trim();
+  if (!id) { toast("请输入原请求编号", true); return; }
+  lookupState = { id, data: null, loading: true };
+  $("lookup-input").value = id;
+  renderLookupResult();
+  const data = await fetchTrajectory(id);
+  lookupState = { id, data, loading: false };
+  if (!expandedIds.has(id)) {
+    // Keep polling the standalone panel while the trajectory is active.
+  }
+  renderLookupResult();
+  scheduleTrajectoryPoll();
+}
+
 
 function renderBanner(round) {
   const el = $("switch-banner");
@@ -399,6 +751,7 @@ async function refresh() {
     const round = viewingRoundId
       ? (await api(`/api/rounds/${encodeURIComponent(viewingRoundId)}`))
       : state.current_round;
+    lastRound = round;
     updateHeader(state, round);
     renderRoundList(state);
     renderBanner(round);
@@ -455,7 +808,12 @@ async function submitSearch(event) {
       </div>`;
     input.value = "";
     viewingRoundId = null;
+    if (res.request_id) {
+      expandedIds.add(res.request_id);
+      delete trajCache[res.request_id];
+    }
     refresh();
+    refreshExpandedTrajectories();
   } catch (err) {
     $("last-legacy").innerHTML = `<div style="color:#ffb0b0">提交失败：${esc(err.message)}</div>`;
     toast(err.message, true);
@@ -512,10 +870,15 @@ $("btn-new-round").addEventListener("click", openRound);
 $("btn-seal").addEventListener("click", sealRound);
 $("btn-delay").addEventListener("click", applyDelay);
 $("delay-input").addEventListener("keydown", (e) => { if (e.key === "Enter") applyDelay(); });
+$("lookup-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  runLookup($("lookup-input").value);
+});
 
 checkHealth();
 setInterval(checkHealth, 15000);
 refresh();
+scheduleTrajectoryPoll();
 </script>
 </body>
 </html>

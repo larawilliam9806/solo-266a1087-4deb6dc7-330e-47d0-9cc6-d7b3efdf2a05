@@ -19,12 +19,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from pathlib import Path
 from typing import List, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -36,6 +37,7 @@ from .state import (
     MATCHED,
     MISMATCH,
     PENDING,
+    SKIPPED,
     GatewayState,
 )
 
@@ -47,6 +49,9 @@ STATIC_DIR = Path(__file__).parent / "static"
 class SearchSubmission(BaseModel):
     query: str = Field(..., min_length=1, max_length=200)
     round_id: Optional[str] = None
+    # Optional caller-chosen original request number.  The gateway otherwise
+    # mints a globally unique one and returns it as ``request_id``.
+    request_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class DelayUpdate(BaseModel):
@@ -106,6 +111,33 @@ def create_app(
         candidate_results = None
         detail = None
         error = None
+        timed_out = False
+        trajectory = None
+        state.mark_shadow_started(request_id)
+        started_mono = time.perf_counter()
+
+        # Fixed comparison-wait budget.  When it elapses the comparison is
+        # recorded as failed-timeout immediately; the underlying HTTP call is
+        # NOT cancelled here (its own adaptive budget may be longer when an
+        # artificial delay was requested), so the candidate can finish and the
+        # operator can still read its final trajectory by request id.  Any
+        # later completion is discarded because the record is no longer
+        # pending ("failure status stays as it was").
+        loop = asyncio.get_running_loop()
+        wait_budget_s = settings.shadow_timeout_ms / 1000.0
+
+        def _on_wait_timeout() -> None:
+            message = (
+                "请求超时：等待新版响应超过 "
+                f"{settings.shadow_timeout_ms}ms，对照已记为失败；"
+                "新版可能仍在处理，可凭原请求编号查询其后续轨迹与最终耗时"
+            )
+            if state.mark_shadow_timeout(
+                request_id, settings.shadow_timeout_ms, message
+            ):
+                logger.info("comparison wait timed out for %s", request_id)
+
+        timeout_handle = loop.call_later(wait_budget_s, _on_wait_timeout)
         try:
             payload = await backend.search(
                 "candidate",
@@ -113,25 +145,34 @@ def create_app(
                 limit,
                 delay_ms=delay_ms,
                 timeout_s=shadow_timeout_s(delay_ms),
+                request_id=request_id,
             )
+            timeout_handle.cancel()
             candidate_results = payload["results"]
             candidate_doc_ids = extract_doc_ids(payload)
+            trajectory = payload.get("trajectory")
             comparison = compare_doc_ids(legacy_doc_ids, candidate_doc_ids)
             detail = comparison["positions"]
             status = MATCHED if comparison["identical"] else MISMATCH
         except SearchBackendError as exc:
+            timeout_handle.cancel()
             status = FAILED
             error = str(exc)
+            timed_out = getattr(exc, "code", None) == "timeout"
         except asyncio.CancelledError:
+            timeout_handle.cancel()
             # Shutdown: release the slot, leave the record untouched.
             state.release_shadow(request_id)
             state.finish_task(round_id, current_task)
             raise
         except Exception:  # never let a background task die silently
+            timeout_handle.cancel()
             status = FAILED
             error = "影子请求出现未预期错误"
             logger.exception("unexpected shadow failure for %s", request_id)
         finally:
+            timeout_handle.cancel()
+            duration_ms = int(round((time.perf_counter() - started_mono) * 1000))
             applied = state.complete_shadow(
                 round_id,
                 request_id,
@@ -140,6 +181,9 @@ def create_app(
                 candidate_results=candidate_results,
                 detail=detail,
                 error=error,
+                timed_out=timed_out,
+                duration_ms=duration_ms,
+                trajectory=trajectory if isinstance(trajectory, dict) else None,
             )
             if not applied:
                 logger.info(
@@ -206,6 +250,260 @@ def create_app(
             "backends": await backend.health(),
         }
 
+    def _not_launched_message(record_shadow: dict) -> str:
+        reason = record_shadow.get("launch_reason")
+        if reason == "inflight_limit" or record_shadow.get("status") == SKIPPED:
+            detail = record_shadow.get("error") or (
+                f"在途影子请求已达上限，本次跳过"
+            )
+            return f"未发起影子请求：{detail}"
+        if reason == "legacy_error":
+            detail = record_shadow.get("error") or "旧版请求失败"
+            return f"未发起影子请求：{detail}"
+        detail = record_shadow.get("error") or "本次提交未获得影子名额"
+        return f"未发起影子请求：{detail}"
+
+    async def _trajectory_envelope(request_id: str, request: Request) -> dict:
+        """Shared implementation for every trajectory lookup route."""
+        located = state.find_request(request_id)
+        backend: HttpSearchBackend = request.app.state.backend
+
+        if located is not None:
+            record = located["record"]
+            shadow = record.get("shadow") or {}
+            launched = bool(shadow.get("launched")) and shadow.get(
+                "status"
+            ) != SKIPPED
+            # Defensive: old/new records both encode skipped as not launched.
+            if shadow.get("status") == SKIPPED:
+                launched = False
+
+            base_meta = {
+                "request_id": request_id,
+                "round_id": located["round_id"],
+                "round_seq": located["round_seq"],
+                "round_state": located["round_state"],
+                "comparison_status": record["status"],
+                "comparison_status_label": record["status_label"],
+                "gateway_status": record["status"],
+                "record": record,
+                # Final trajectory snapshot captured from the /search response.
+                "cached_trajectory": (shadow or {}).get("trajectory"),
+                "gateway": {
+                    "round_id": located["round_id"],
+                    "round_state": located["round_state"],
+                    "status": record["status"],
+                    "status_label": record["status_label"],
+                    "submitted_at": record.get("submitted_at"),
+                    "shadow": shadow,
+                },
+            }
+
+            if not launched:
+                message = _not_launched_message(shadow)
+                base_meta.update(
+                    {
+                        "available": False,
+                        "found": False,
+                        "upstream_found": False,
+                        "shadow_launched": False,
+                        "launched": False,
+                        "reason": "not_launched",
+                        "reason_code": "shadow_not_launched",
+                        "code": "shadow_not_launched",
+                        "kind": "not_launched",
+                        "trajectory": None,
+                        "message": message,
+                        "detail": message,
+                        # Keep the comparison's own status at top level.
+                        "status": record["status"],
+                        "status_label": record["status_label"],
+                    }
+                )
+                return base_meta
+
+            upstream = await backend.get_trajectory(request_id)
+            traj = upstream.get("trajectory") if upstream.get("found") else None
+            if traj is not None:
+                # Surface the trajectory's own fields (stage, timings,
+                # segments, ...) at the top level while keeping gateway facts
+                # under explicit namespaces.
+                payload = dict(traj)
+                payload.update(base_meta)
+                payload.update(
+                    {
+                        "available": True,
+                        "found": True,
+                        "upstream_found": True,
+                        "shadow_launched": True,
+                        "launched": True,
+                        "reason": "found",
+                        "reason_code": "found",
+                        "trajectory": traj,
+                        "trajectory_status": traj.get("status"),
+                        "upstream_status": traj.get("status"),
+                    }
+                )
+                # Never let a trajectory payload overwrite comparison status.
+                payload["comparison_status"] = record["status"]
+                payload["gateway_status"] = record["status"]
+                return payload
+
+            missing_reason = (
+                "upstream_unavailable"
+                if not upstream.get("not_found", True)
+                and upstream.get("error")
+                and "无法连接" in str(upstream.get("error"))
+                else "trajectory_not_found"
+            )
+            if upstream.get("error") and "超时" in str(upstream.get("error")):
+                missing_reason = "upstream_timeout"
+            message = (
+                "影子请求已发起（原请求编号 "
+                f"{request_id}），但新版服务当前查不到对应轨迹；"
+                "该轨迹可能已被最近结束的 100 条记录淘汰，或新版服务已重启。"
+                "网关侧对照状态保持不变。"
+            )
+            base_meta.update(
+                {
+                    "available": False,
+                    "found": False,
+                    "upstream_found": False,
+                    "shadow_launched": True,
+                    "launched": True,
+                    "reason": missing_reason,
+                    "reason_code": missing_reason,
+                    "code": missing_reason,
+                    "kind": "launched_but_trajectory_missing",
+                    "trajectory": None,
+                    "upstream_error": upstream.get("error"),
+                    "upstream_status_code": upstream.get("status_code"),
+                    "message": message,
+                    "detail": message,
+                    "status": record["status"],
+                    "status_label": record["status_label"],
+                }
+            )
+            return base_meta
+
+        # Gateway has never heard of this id: still probe the candidate so an
+        # operator holding a raw candidate id can look it up.
+        upstream = await backend.get_trajectory(request_id)
+        traj = upstream.get("trajectory") if upstream.get("found") else None
+        if traj is not None:
+            payload = dict(traj)
+            payload.update(
+                {
+                    "request_id": request_id,
+                    "available": True,
+                    "found": True,
+                    "upstream_found": True,
+                    "shadow_launched": None,
+                    "launched": None,
+                    "gateway_record": None,
+                    "record": None,
+                    "reason": "found_upstream_only",
+                    "trajectory": traj,
+                }
+            )
+            return payload
+
+        if upstream.get("error") and not upstream.get("not_found", True):
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "detail": "网关没有该请求编号，且查询新版轨迹失败："
+                    f"{upstream.get('error')}",
+                    "code": "trajectory_upstream_error",
+                    "request_id": request_id,
+                    "found": False,
+                },
+            )
+        return JSONResponse(
+            status_code=404,
+            content={
+                "detail": "原请求编号不存在，新版也查不到对应轨迹",
+                "code": "request_not_found",
+                "request_id": request_id,
+                "found": False,
+            },
+        )
+
+    @app.get("/api/requests")
+    async def list_requests():
+        return {"requests": state.list_request_ids()}
+
+    @app.get("/api/requests/{request_id}")
+    async def get_request(request_id: str, request: Request):
+        result = await _trajectory_envelope(request_id, request)
+        if isinstance(result, JSONResponse):
+            return result
+        return result
+
+    @app.get("/api/requests/{request_id}/trajectory")
+    @app.get("/api/requests/{request_id}/trace")
+    async def get_request_trajectory(request_id: str, request: Request):
+        result = await _trajectory_envelope(request_id, request)
+        if isinstance(result, JSONResponse):
+            return result
+        return result
+
+    # Aliases matching trajectory-resource style naming.
+    @app.get("/api/trajectories/{request_id}")
+    @app.get("/api/shadow/{request_id}")
+    @app.get("/api/shadows/{request_id}")
+    async def get_trajectory_alias(request_id: str, request: Request):
+        result = await _trajectory_envelope(request_id, request)
+        if isinstance(result, JSONResponse):
+            return result
+        return result
+
+    @app.get("/api/trajectory/{request_id}")
+    @app.get("/api/traces/{request_id}")
+    async def get_trace_alias(request_id: str, request: Request):
+        result = await _trajectory_envelope(request_id, request)
+        if isinstance(result, JSONResponse):
+            return result
+        return result
+
+    # Nested / alternative resource spellings of the same lookup.
+    @app.get("/api/rounds/{round_id}/requests/{request_id}")
+    @app.get("/api/rounds/{round_id}/requests/{request_id}/trajectory")
+    async def get_round_request_trajectory(
+        round_id: str, request_id: str, request: Request
+    ):
+        result = await _trajectory_envelope(request_id, request)
+        if isinstance(result, JSONResponse):
+            return result
+        if isinstance(result, dict):
+            result.setdefault("round_id", round_id)
+        return result
+
+    @app.get("/api/search/{request_id}/trajectory")
+    @app.get("/api/searches/{request_id}/trajectory")
+    async def get_search_trajectory_alias(request_id: str, request: Request):
+        result = await _trajectory_envelope(request_id, request)
+        if isinstance(result, JSONResponse):
+            return result
+        return result
+
+    @app.get("/api/trajectories/{request_id}/raw")
+    async def get_trajectory_raw(request_id: str, request: Request):
+        """Pass-through of the candidate's raw trajectory response."""
+        backend: HttpSearchBackend = request.app.state.backend
+        upstream = await backend.get_trajectory(request_id)
+        if upstream.get("found"):
+            return upstream["trajectory"]
+        return JSONResponse(
+            status_code=404,
+            content={
+                "detail": "新版查不到该轨迹",
+                "code": "trajectory_not_found",
+                "request_id": request_id,
+                "found": False,
+            },
+        )
+
     @app.post("/api/search")
     async def submit_search(submission: SearchSubmission, request: Request):
         """Answer with the legacy result immediately; shadow asynchronously."""
@@ -249,6 +547,7 @@ def create_app(
             legacy_doc_ids=legacy_doc_ids,
             legacy_results=legacy_results,
             legacy_error=legacy_error,
+            client_request_id=submission.request_id,
         )
         if record is None:
             raise HTTPException(

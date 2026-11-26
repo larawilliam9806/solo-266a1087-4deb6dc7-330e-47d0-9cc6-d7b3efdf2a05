@@ -23,6 +23,8 @@ class Settings:
     legacy_timeout_ms: int
     comparison_limit: int
     default_delay_ms: int
+    # Has a default so older positional Settings(...) construction still works.
+    trajectory_timeout_ms: int = 3000
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -39,4 +41,7 @@ class Settings:
             legacy_timeout_ms=_int_env("LEGACY_TIMEOUT_MS", 5000, 100, 60_000),
             comparison_limit=_int_env("COMPARISON_LIMIT", 10, 1, 50),
             default_delay_ms=_int_env("SHADOW_DEFAULT_DELAY_MS", 1500, 0, 60_000),
+            trajectory_timeout_ms=_int_env(
+                "TRAJECTORY_TIMEOUT_MS", 3000, 100, 30_000
+            ),
         )

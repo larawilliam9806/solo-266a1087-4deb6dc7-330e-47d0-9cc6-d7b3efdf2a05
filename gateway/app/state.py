@@ -6,11 +6,14 @@ short and synchronous, so they never block the event loop for meaningful time.
 """
 from __future__ import annotations
 
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set
+
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.\-:]{1,128}$")
 
 
 def utcnow() -> str:
@@ -50,6 +53,15 @@ class ShadowOutcome:
     detail: Optional[List[dict]] = None
     error: Optional[str] = None
     completed_at: Optional[str] = None
+    # Whether a background shadow call was actually fired.  False covers both
+    # the in-flight cap ("skipped") and legacy failure ("never launched").
+    launched: bool = True
+    launch_reason: Optional[str] = None
+    timed_out: bool = False
+    started_at: Optional[str] = None
+    duration_ms: Optional[int] = None
+    # Final trajectory reported by the candidate /search response, if any.
+    trajectory: Optional[dict] = None
 
 
 @dataclass
@@ -99,10 +111,19 @@ class SearchRecord:
             "shadow": {
                 "status": shadow.status,
                 "status_label": STATUS_LABELS.get(shadow.status, shadow.status),
+                "launched": shadow.launched,
+                "launch_reason": shadow.launch_reason,
+                "not_launched_reason": (
+                    shadow.launch_reason if not shadow.launched else None
+                ),
+                "timed_out": shadow.timed_out,
+                "started_at": shadow.started_at,
+                "duration_ms": shadow.duration_ms,
                 "candidate_doc_ids": shadow.candidate_doc_ids,
                 "candidate_results": shadow.candidate_results,
                 "error": shadow.error,
                 "completed_at": shadow.completed_at,
+                "trajectory": shadow.trajectory,
             },
             "comparison": comparison,
         }
@@ -145,6 +166,10 @@ class GatewayState:
         self.round_order: List[str] = []
         self.current_round_id: Optional[str] = None
         self._inflight: Dict[str, str] = {}  # request_id -> round_id, global
+        # Global original-request-number index: request_id -> round_id.
+        # Lets operators look a shadow up by its original id even after the
+        # round was sealed or the comparison was marked failed.
+        self.request_index: Dict[str, str] = {}
         self._round_seq = 0
         self._request_seq = 0
         self.open_round()  # round 1 is ready for submissions immediately
@@ -279,19 +304,35 @@ class GatewayState:
         legacy_doc_ids: Optional[List[str]] = None,
         legacy_results: Optional[List[dict]] = None,
         legacy_error: Optional[str] = None,
+        client_request_id: Optional[str] = None,
     ) -> Optional[SearchRecord]:
         """Append a record to the round and try to reserve a shadow slot.
 
         Returns the record when it was recorded, and ``None`` when the round is
         unknown or already sealed (the submission must be rejected).
+
+        Every record gets a globally unique "original request number" which is
+        also sent to the candidate as its trajectory key.  A caller-supplied
+        id is honoured when it is safe and unused.
         """
         with self.lock:
             round_obj = self.rounds.get(round_id)
             if round_obj is None or round_obj.sealed:
                 return None
             self._request_seq += 1
+            request_id: Optional[str] = None
+            if client_request_id:
+                candidate_id = str(client_request_id).strip()
+                if (
+                    candidate_id
+                    and _SAFE_REQUEST_ID_RE.match(candidate_id)
+                    and candidate_id not in self.request_index
+                ):
+                    request_id = candidate_id
+            if request_id is None:
+                request_id = f"{round_id}-q{self._request_seq}"
             record = SearchRecord(
-                id=f"{round_id}-q{self._request_seq}",
+                id=request_id,
                 seq=len(round_obj.requests) + 1,
                 query=query,
                 submitted_at=utcnow(),
@@ -302,23 +343,83 @@ class GatewayState:
                 legacy_error=legacy_error,
             )
             round_obj.requests.append(record)
+            self.request_index[record.id] = round_id
 
             if legacy_error is not None:
                 record.shadow.status = FAILED
+                record.shadow.launched = False
+                record.shadow.launch_reason = "legacy_error"
                 record.shadow.error = "旧版请求失败，未发起影子请求"
                 record.shadow.completed_at = utcnow()
                 return record
 
             if len(self._inflight) >= self.max_inflight:
                 record.shadow.status = SKIPPED
+                record.shadow.launched = False
+                record.shadow.launch_reason = "inflight_limit"
                 record.shadow.error = (
                     f"在途影子请求已达上限 {self.max_inflight}，本次跳过"
                 )
                 record.shadow.completed_at = utcnow()
                 return record
 
+            record.shadow.launched = True
             self._inflight[record.id] = round_id
             return record
+
+    def find_request(self, request_id: str) -> Optional[dict]:
+        """Locate one request by its global original request number.
+
+        Returns a snapshot dict with the record, its round id and sealed flag,
+        or ``None`` when the id is unknown.
+        """
+        with self.lock:
+            round_id = self.request_index.get(request_id)
+            if round_id is None:
+                return None
+            round_obj = self.rounds.get(round_id)
+            if round_obj is None:
+                return None
+            record = next(
+                (item for item in round_obj.requests if item.id == request_id),
+                None,
+            )
+            if record is None:
+                return None
+            return {
+                "round_id": round_id,
+                "round_seq": round_obj.seq,
+                "round_state": "sealed" if round_obj.sealed else "open",
+                "round_sealed": round_obj.sealed,
+                "record": record.to_dict(),
+            }
+
+    def list_request_ids(self) -> List[dict]:
+        with self.lock:
+            out = []
+            for request_id, round_id in self.request_index.items():
+                round_obj = self.rounds.get(round_id)
+                record = None
+                if round_obj is not None:
+                    record = next(
+                        (item for item in round_obj.requests if item.id == request_id),
+                        None,
+                    )
+                out.append(
+                    {
+                        "request_id": request_id,
+                        "round_id": round_id,
+                        "query": record.query if record else None,
+                        "status": record.status if record else None,
+                        "shadow_status": (
+                            record.shadow.status if record else None
+                        ),
+                        "shadow_launched": (
+                            record.shadow.launched if record else None
+                        ),
+                    }
+                )
+            return list(reversed(out))
 
     def register_task(self, round_id: str, task: object) -> None:
         with self.lock:
@@ -336,6 +437,46 @@ class GatewayState:
         with self.lock:
             self._inflight.pop(request_id, None)
 
+    def mark_shadow_started(self, request_id: str) -> None:
+        with self.lock:
+            round_id = self.request_index.get(request_id)
+            round_obj = self.rounds.get(round_id) if round_id else None
+            if round_obj is None:
+                return
+            record = next(
+                (item for item in round_obj.requests if item.id == request_id), None
+            )
+            if record is not None and record.shadow.started_at is None:
+                record.shadow.started_at = utcnow()
+
+    def mark_shadow_timeout(
+        self, request_id: str, wait_ms: int, error: str
+    ) -> bool:
+        """Mark an in-flight comparison failed because the wait budget elapsed.
+
+        This only transitions a still-``pending`` record.  It never releases
+        the in-flight slot: the underlying shadow call may keep running (the
+        candidate tracks its own trajectory): the eventual completion is
+        discarded and the failed comparison status stays put.  Sealed rounds
+        (already ``incomplete``) are likewise left untouched.
+        """
+        with self.lock:
+            round_id = self.request_index.get(request_id)
+            round_obj = self.rounds.get(round_id) if round_id else None
+            if round_obj is None:
+                return False
+            record = next(
+                (item for item in round_obj.requests if item.id == request_id), None
+            )
+            if record is None or record.shadow.status != PENDING:
+                return False
+            record.shadow.status = FAILED
+            record.shadow.timed_out = True
+            record.shadow.error = error
+            record.shadow.duration_ms = wait_ms
+            record.shadow.completed_at = utcnow()
+            return True
+
     def complete_shadow(
         self,
         round_id: str,
@@ -345,11 +486,18 @@ class GatewayState:
         candidate_results: Optional[List[dict]] = None,
         detail: Optional[List[dict]] = None,
         error: Optional[str] = None,
+        timed_out: bool = False,
+        duration_ms: Optional[int] = None,
+        trajectory: Optional[dict] = None,
     ) -> bool:
         """Record a shadow result unless the round has been sealed.
 
         The in-flight slot is always released.  Returns ``True`` when the
         result was applied, ``False`` when it arrived late and was discarded.
+
+        A record that has already reached a terminal state (for example a
+        timeout failure) is never overwritten, so the failure status stays
+        put even if a late completion arrives afterwards.
         """
         with self.lock:
             self._inflight.pop(request_id, None)
@@ -368,6 +516,10 @@ class GatewayState:
             record.shadow.candidate_results = candidate_results
             record.shadow.detail = detail
             record.shadow.error = error
+            record.shadow.timed_out = timed_out
+            record.shadow.duration_ms = duration_ms
+            if trajectory is not None:
+                record.shadow.trajectory = trajectory
             record.shadow.completed_at = utcnow()
             return True
 
